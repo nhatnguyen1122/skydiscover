@@ -22,6 +22,45 @@ from skydiscover.utils.metrics import format_metrics, get_score
 
 logger = logging.getLogger(__name__)
 
+# Written next to every checkpoint: cumulative token usage and wall clock of all
+# run segments up to that checkpoint, so a resumed run reports whole-run costs.
+RUN_STATS_FILE = "run_stats.json"
+
+
+def _add_usage(a: Dict[str, Any], b: Dict[str, Any]) -> Dict[str, Any]:
+    """Element-wise sum of two token-usage dicts (nested dicts of numbers)."""
+    out: Dict[str, Any] = {}
+    for key in set(a) | set(b):
+        x, y = a.get(key), b.get(key)
+        if isinstance(x, dict) or isinstance(y, dict):
+            out[key] = _add_usage(x or {}, y or {})
+        elif isinstance(x, (int, float)) or isinstance(y, (int, float)):
+            out[key] = (x or 0) + (y or 0)
+            if key == "llm_seconds":
+                out[key] = round(out[key], 3)
+        else:
+            out[key] = x if x is not None else y
+    return out
+
+
+def _segment_usage(usage_at_start: Dict[str, Any]) -> Dict[str, Any]:
+    """Token usage of the current process since ``usage_at_start``, incl. per model."""
+    usage = USAGE.delta(usage_at_start)
+    now = USAGE.snapshot()
+    before_models = usage_at_start.get("by_model", {})
+    by_model = {}
+    for name, row in now.get("by_model", {}).items():
+        prev = before_models.get(name, {})
+        diff = {k: v - prev.get(k, 0) for k, v in row.items()}
+        if diff.get("calls"):
+            diff["llm_seconds"] = round(diff.get("llm_seconds", 0.0), 3)
+            by_model[name] = diff
+    usage["by_model"] = by_model
+    usage["calls_without_usage"] = now.get("calls_without_usage", 0) - usage_at_start.get(
+        "calls_without_usage", 0
+    )
+    return usage
+
 
 class Runner:
     """Top-level entry point for a discovery run.
@@ -81,6 +120,13 @@ class Runner:
         # Initialize the discovery controller
         self.discovery_controller: Optional[DiscoveryController] = None
 
+        # Cost accounting across resumes: stats of earlier segments (loaded from
+        # the checkpoint's run_stats.json) and the start of the current segment.
+        self._prior_stats: Optional[Dict[str, Any]] = None
+        self._segment_started_at: float = time.time()
+        self._segment_usage_at_start: Dict[str, Any] = USAGE.snapshot()
+        self._segment_start_iteration: int = 0
+
         logger.info(f"Runner ready: search={self.name}, program={self.initial_program_path}")
 
     @property
@@ -122,6 +168,8 @@ class Runner:
         max_iterations = iterations if iterations is not None else self.config.max_iterations
         run_started_at = time.time()
         usage_at_start = USAGE.snapshot()
+        self._segment_started_at = run_started_at
+        self._segment_usage_at_start = usage_at_start
 
         start_iteration = 0
         if checkpoint_path and os.path.exists(checkpoint_path):
@@ -130,6 +178,7 @@ class Runner:
             logger.info(f"Resuming from iteration {start_iteration}")
         else:
             start_iteration = self.database.last_iteration
+        self._segment_start_iteration = start_iteration
 
         # Create the discovery controller input
         controller_input = DiscoveryControllerInput(
@@ -402,6 +451,13 @@ class Runner:
         os.makedirs(checkpoint_path, exist_ok=True)
 
         self.database.save(checkpoint_path, iteration)
+        try:
+            from skydiscover.search.utils.checkpoint_manager import SafeJSONEncoder
+
+            with open(os.path.join(checkpoint_path, RUN_STATS_FILE), "w") as f:
+                json.dump(self._cumulative_stats(iteration), f, indent=2, cls=SafeJSONEncoder)
+        except Exception as e:
+            logger.warning(f"Failed to write {RUN_STATS_FILE}: {e}")
 
         best = self._get_best_program()
         if best:
@@ -436,6 +492,44 @@ class Runner:
             raise FileNotFoundError(f"Checkpoint not found: {checkpoint_path}")
         self.database.load(checkpoint_path)
         logger.info(f"Loaded checkpoint (iteration {self.database.last_iteration})")
+        stats_path = os.path.join(checkpoint_path, RUN_STATS_FILE)
+        self._prior_stats = None
+        if os.path.exists(stats_path):
+            try:
+                with open(stats_path) as f:
+                    self._prior_stats = json.load(f)
+                total = self._prior_stats.get("token_usage", {}).get("total", {})
+                logger.info(
+                    f"Earlier segments: {self._prior_stats.get('wall_clock_seconds', 0):.1f}s, "
+                    f"{int(total.get('total_tokens', 0))} tokens (added to the run summary)"
+                )
+            except Exception as e:
+                logger.warning(f"Could not read {stats_path}: {e}")
+        else:
+            logger.warning(
+                f"No {RUN_STATS_FILE} in {checkpoint_path}: run_summary.json will only "
+                "count this segment's tokens and wall clock"
+            )
+
+    def _cumulative_stats(self, iteration: Optional[int] = None) -> Dict[str, Any]:
+        """Token usage and wall clock of all segments so far (earlier + current)."""
+        now = time.time()
+        segment = {
+            "start_iteration": self._segment_start_iteration,
+            "end_iteration": iteration,
+            "started_at": self._segment_started_at,
+            "wall_clock_seconds": now - self._segment_started_at,
+            "token_usage": _segment_usage(self._segment_usage_at_start),
+        }
+        prior = self._prior_stats or {}
+        prior_segments = prior.get("segments", [])
+        return {
+            "wall_clock_seconds": prior.get("wall_clock_seconds", 0.0)
+            + segment["wall_clock_seconds"],
+            "started_at": prior.get("started_at", self._segment_started_at),
+            "token_usage": _add_usage(prior.get("token_usage", {}), segment["token_usage"]),
+            "segments": prior_segments + [segment],
+        }
 
     def _get_best_program(self) -> Optional[Program]:
         if self.database.best_program_id:
@@ -453,17 +547,19 @@ class Runner:
     ) -> None:
         """Write wall-clock runtime and LLM token usage for this run."""
         try:
-            usage_now = USAGE.snapshot()
-            usage = USAGE.delta(usage_at_start)
-            usage["by_model"] = usage_now.get("by_model", {})
-            usage["calls_without_usage"] = usage_now.get("calls_without_usage", 0)
+            # Whole-run figures: earlier segments (from the checkpoint's
+            # run_stats.json, if resumed) plus this segment.
+            stats = self._cumulative_stats()
+            usage = stats["token_usage"]
             summary = {
                 "search": self.name,
                 "max_iterations": max_iterations,
-                "wall_clock_seconds": time.time() - run_started_at,
-                "started_at": run_started_at,
+                "wall_clock_seconds": stats["wall_clock_seconds"],
+                "started_at": stats["started_at"],
                 "finished_at": time.time(),
                 "token_usage": usage,
+                "resumed": len(stats["segments"]) > 1,
+                "segments": stats["segments"],
                 "best_program_id": best_program.id if best_program else None,
                 "best_metrics": best_program.metrics if best_program else None,
                 "best_iteration": best_program.iteration_found if best_program else None,
